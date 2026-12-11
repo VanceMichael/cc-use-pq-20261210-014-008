@@ -1,10 +1,12 @@
 import { pathToFileURL } from 'node:url';
 import { issueReceipt, reopenReceipt, review } from './archive/kit-receipt.js';
-import { exportShow,openShow } from './archive/show-copy.js';
+import { buildShow,openShow } from './archive/show-copy.js';
 import { openLot,packLot,MAX_LOT } from './archive/delivery-lot.js';
 import { collectVisible,inspectEditionChange } from './desk/edition-review.js';
 import { reworkList } from './desk/diagnostics.js';
-import { resolveInspections } from './desk/reinspection.js';
+import { notesBatchFromBytes, resolveStationInspections, resolveInspections,
+  type InspectionNote, type NoteBatch } from './desk/reinspection.js';
+import { readNotesDocument } from './desk/notes-file.js';
 import { pickSurface,surveySurface } from './desk/surface.js';
 import { assemblyPlan } from './desk/assembly.js';
 import { attendance, compareEditions, sceneOf } from './desk/inspection.js';
@@ -26,8 +28,9 @@ const USAGE = [
   'lot LOT',
   'surface RECEIPT X Y WIDTH HEIGHT',
   'pick RECEIPT X Y',
-  'reinspect RECEIPT NOTES',
+  'reinspect RECEIPT NOTES [MORE_NOTES...] [--station NAME=NOTES ...]',
   'send-show INPUT_LIST OUTPUT',
+  'send-parts INPUT_LIST OUTPUT',
   'receive-show FILE [STATION]',
   'review-change BEFORE_RECEIPT AFTER_RECEIPT CHECKPOINTS',
   'coverage RECEIPT REGIONS',
@@ -102,12 +105,53 @@ export async function dispatch(name: string | undefined, args: string[]) {
     const scanned=openLot(await readLocal(args[0]!,MAX_LOT));
     return {directory:scanned.directory,expectedBytes:scanned.expectedBytes,entries:scanned.entries};
   }
-  if (name==='reinspect') {
-    count(args,2);
+  if (name==='reinspect' || name==='recheck') {
+    // reinspect RECEIPT NOTES...：多份复检文件按送达顺序合并。
+    // 来源标记优先取文件自带的 {station, notes}，否则按 --station 参数，最后按位置编号。
+    if (args.length<2) {
+      throw new RangeError('复检至少需要凭据和一份复检文件');
+    }
     const opened=reopenReceipt(await readLocal(args[0]!,1_200_000));
-    return resolveInspections(opened.intake,opened.plan,opened.outcome,await readJSON(args[1]!));
+    const rest=args.slice(1);
+    const names:Record<string,string>={};
+    const paths:string[]=[];
+    for (let at=0;at<rest.length;at++) {
+      const value=rest[at]!;
+      if (value==='--station') {
+        const assignment=rest[at+1];
+        if (!assignment||!assignment.includes('=')) {
+          throw new RangeError('--station 需要 名称=文件');
+        }
+        const split=assignment.indexOf('=');
+        names[assignment.slice(split+1)]=assignment.slice(0,split);
+        paths.push(assignment.slice(split+1));
+        at++;
+      } else if (value.startsWith('--station=')) {
+        const assignment=value.slice(10);
+        const split=assignment.indexOf('=');
+        if (split<1) {
+          throw new RangeError('--station 需要 名称=文件');
+        }
+        names[assignment.slice(split+1)]=assignment.slice(0,split);
+        paths.push(assignment.slice(split+1));
+      } else {
+        paths.push(value);
+      }
+    }
+    const batches:NoteBatch[]=[];
+    for (const [position,path] of paths.entries()) {
+      const raw=await readLocal(path,1_200_000);
+      const doc=readNotesDocument(raw);
+      const station=doc.station??names[path]??'desk-'+String(position+1).padStart(2,'0');
+      batches.push(notesBatchFromBytes(station,raw,doc.damage,doc.notes as InspectionNote[]));
+    }
+    if (!batches.length) {
+      throw new RangeError('复检至少需要凭据和一份复检文件');
+    }
+    return resolveStationInspections(opened.intake,opened.plan,opened.outcome,batches);
   }
-  if (name==='send-show') {
+  if (name==='send-show' || name==='send-parts') {
+    const partial=name==='send-parts';
     count(args,2);
     const list=await readJSON(args[0]!);
     if (!Array.isArray(list) || list.length<1 || list.length>16) {
@@ -117,13 +161,26 @@ export async function dispatch(name: string | undefined, args: string[]) {
     const items=[];
     for (const row of list) {
       const receipt=await readLocal(row.receipt,Math.min(1_200_000,remaining));
-      const notes=await readJSON(row.notes);
       remaining-=receipt.length;
-      items.push({station:row.station,receipt,notes});
+      // notes 可以是单个文件、文件数组；也可以只给旧式的复检单 JSON。
+      const listed=Array.isArray(row.notes)
+        ? row.notes : row.notes===undefined ? [] : [row.notes];
+      const files:Buffer[]=[];
+      const direct:unknown[]=[];
+      for (const entry of listed) {
+        if (typeof entry==='string') {
+          const raw=await readLocal(entry,Math.min(1_200_000,remaining));
+          remaining-=raw.length;
+          files.push(raw);
+        } else {
+          direct.push(entry);
+        }
+      }
+      items.push({station:row.station,receipt,notes:files,...(direct.length?{noteList:direct}:{})});
     }
-    const raw=exportShow(items);
-    await installResult(args[1]!,raw);
-    return {bytes:raw.length};
+    const result=buildShow(items,{partial});
+    await installResult(args[1]!,result.buffer);
+    return {bytes:result.buffer.length,stations:result.stations,omitted:result.omitted};
   }
   if (name==='receive-show') {
     if (args.length<1 || args.length>2) {
